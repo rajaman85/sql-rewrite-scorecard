@@ -435,6 +435,10 @@ class Rule10ReportingTests(unittest.TestCase):
             "SELECT a.id FROM (SELECT 1) d(c1) JOIN a ON 1 = 1 WHERE a.x = a.x AND a.x IS NOT NULL",
             'SELECT a.id FROM (SELECT 1, 2) AS d("c1", c2) JOIN a ON 1 = 1 WHERE a.x = a.x AND a.x IS NOT NULL',
             "SELECT a.id FROM a JOIN b USING (id) WHERE a.x = a.x AND x IS NOT NULL",
+            # IS [NOT] DISTINCT FROM in SELECT must not stop FROM scanning early; DISTINCT alias still works.
+            "SELECT CASE WHEN x IS DISTINCT FROM id THEN 1 ELSE 0 END FROM a WHERE x = x AND x IS NOT NULL",
+            "SELECT CASE WHEN x IS NOT DISTINCT FROM id THEN 1 ELSE 0 END FROM a WHERE x = x AND x IS NOT NULL",
+            "SELECT x distinct FROM a WHERE x = x AND x IS NOT NULL",
         ):
             with self.subTest(allowed_query=query):
                 findings = scan_sql_text(conn, query, rules="rule10")

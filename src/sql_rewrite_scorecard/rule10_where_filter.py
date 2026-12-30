@@ -16,6 +16,7 @@ from sql_rewrite_scorecard.tokens import (
     FROM_STOP_KEYWORDS,
     extract_clause_slices,
     find_matching_paren,
+    is_from_clause,
     is_punct,
     is_subquery_tokens,
     is_word,
@@ -149,7 +150,7 @@ def _extract_top_level_from_sources(
             depth += 1
         elif is_punct(branch_tokens, idx, ")"):
             depth = max(0, depth - 1)
-        elif depth == 0 and is_word(branch_tokens, idx, "FROM"):
+        elif depth == 0 and is_from_clause(branch_tokens, idx):
             sources, verified = _collect_from_sources(branch_tokens, idx + 1, len(branch_tokens))
             return tuple(sources), verified
     return (), False
