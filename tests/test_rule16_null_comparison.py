@@ -9,8 +9,8 @@ import sqlite3
 import unittest
 
 from schema_gate import scan_sql_text
-from sql_rewrite_scorecard.tokens import tokenize_sql
 
+from sql_rewrite_scorecard.tokens import tokenize_sql
 from tests._helpers import multi_rule_schema_conn
 
 
@@ -83,7 +83,14 @@ class TestRule16NullComparison(unittest.TestCase):
         self.addCleanup(conn.close)
         conn.execute("CREATE TABLE t(x INT NOT NULL, y INT)")
         conn.execute("INSERT INTO t VALUES (1, 4), (2, NULL)")
-        for param in ("$ns::case", "$ns::between", "$ns::order"):
+        for param in (
+            "$ns::case",
+            "$ns::between",
+            "$ns::order",
+            "$ns::foo$case",
+            "$ns::foo$between",
+            "$ns::foo$order",
+        ):
             with self.subTest(param=param):
                 query = f"SELECT x FROM t WHERE x = {param} AND y = NULL"
                 self.assertEqual(conn.execute(query, {param[1:]: 1}).fetchall(), [])
