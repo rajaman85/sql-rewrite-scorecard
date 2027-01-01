@@ -23,6 +23,7 @@ from sql_rewrite_scorecard.tokens import (
     is_punct,
     is_subquery_tokens,
     is_word,
+    top_level_positions,
     unwrap_parens,
 )
 
@@ -42,22 +43,13 @@ def _addends(tokens: list[Token], sign: int = 1) -> list[tuple[int, list[Token]]
     if is_subquery_tokens(expr):
         return [(sign, tokens)]
     parts: list[tuple[int, list[Token]]] = []
-    depth = case_depth = start = 0
+    start = 0
     current_sign = sign
-    for idx in range(len(expr)):
-        if is_punct(expr, idx, "("):
-            depth += 1
-        elif is_punct(expr, idx, ")"):
-            depth -= 1
-        elif depth == 0:
-            if is_word(expr, idx, "CASE"):
-                case_depth += 1
-            elif is_word(expr, idx, "END"):
-                case_depth = max(0, case_depth - 1)
-            elif case_depth == 0 and _is_binary_add_op(expr, idx):
-                parts.append((current_sign, expr[start:idx]))
-                current_sign = sign if expr[idx][1] == "+" else -sign
-                start = idx + 1
+    for idx in top_level_positions(expr):
+        if _is_binary_add_op(expr, idx):
+            parts.append((current_sign, expr[start:idx]))
+            current_sign = sign if expr[idx][1] == "+" else -sign
+            start = idx + 1
     if not parts:
         if (
             len(expr) > 2

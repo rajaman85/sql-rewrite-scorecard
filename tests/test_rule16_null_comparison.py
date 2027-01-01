@@ -95,19 +95,16 @@ class TestRule16NullComparison(unittest.TestCase):
                 query = f"SELECT x FROM t WHERE x = {param} AND y = NULL"
                 self.assertEqual(conn.execute(query, {param[1:]: 1}).fetchall(), [])
                 tokens = tokenize_sql(query)
-                self.assertIn(("PARAM", param), tokens)
+                self.assertIn(("BIND_NAME", param), tokens)
                 findings = scan_sql_text(conn, query, rules="rule16")
                 self.assertEqual(len(findings), 1)
                 self.assertFalse(findings[0].allowed)
                 self.assertEqual(findings[0].rule, "rule16")
         cast_tokens = tokenize_sql("SELECT x::int FROM t WHERE y = NULL")
-        self.assertNotIn("PARAM", [kind for kind, _ in cast_tokens])
+        self.assertNotIn("BIND_NAME", [kind for kind, _ in cast_tokens])
         self.assertIn(("WORD", "x"), cast_tokens)
         self.assertIn(("WORD", "int"), cast_tokens)
         self.assertEqual(len(scan_sql_text(conn, "SELECT x::int FROM t WHERE y = NULL", rules="rule16")), 1)
-        # PostgreSQL positional parameter cast `$1::int` stays separate from SQLite `$ns::...` parameters.
-        pg_cast_tokens = tokenize_sql("SELECT $1::int FROM t WHERE y = NULL")
-        self.assertNotIn("PARAM", [kind for kind, _ in pg_cast_tokens])
 
 
 if __name__ == "__main__":

@@ -18,10 +18,12 @@ TOKEN_RE = re.compile(
     | (?P<DQUOTE>"(?:[^"]|"")*")
     | (?P<BQUOTE>`(?:[^`]|``)*`)
     | (?P<BRACKET>\[[^\]]*\])
-    | (?P<NUM>[0-9]+(?:\.[0-9]+)?)
-    | (?P<PARAM>\$[^\W\d][\w$]*(?:::[\w$]+)+)
+    # Consume the entire parameter even without a Tcl suffix. A trailing $
+    # or :: belongs to the name and must not hide a following operator.
+    | (?P<BIND_NAME>(?:(?<!:):|[@$#])(?:[\w$\x80-\U0010ffff]|::)++(?:\([^\t-\r )]*\))?)
+    | (?P<NUM>[0-9]+(?:\.[0-9]*)?)
     | (?P<OP>==|<>|!=|<=|>=|=|<|>)
-    | (?P<WORD>[^\W\d][\w$]*)
+    | (?P<WORD>[A-Za-z_\x80-\U0010ffff][\w$\x80-\U0010ffff]*)
     | (?P<PUNCT>[(),;.])
     | (?P<OTHER>.)
     """,
@@ -29,22 +31,12 @@ TOKEN_RE = re.compile(
 )
 
 FROM_STOP_KEYWORDS = frozenset(
-    {
-        "WHERE",
-        "GROUP",
-        "HAVING",
-        "WINDOW",
-        "ORDER",
-        "LIMIT",
-        "UNION",
-        "INTERSECT",
-        "EXCEPT",
-        "VALUES",
-    }
+    {"WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "VALUES"}
 )
 JOIN_START_KEYWORDS = frozenset({"JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "OUTER"})
 NON_ALIAS_KEYWORDS = (
-    FROM_STOP_KEYWORDS | JOIN_START_KEYWORDS | frozenset({"ON", "USING", "SET", "INTO", "FOR", "FETCH", "OFFSET"})
+    FROM_STOP_KEYWORDS | JOIN_START_KEYWORDS
+    | frozenset({"ON", "USING", "SET", "INTO", "FOR", "FETCH", "OFFSET", "ISNULL", "NOTNULL"})
 )
 LHS_BOUNDARY_WORDS = frozenset(
     {"WHERE", "AND", "OR", "NOT", "ON", "HAVING", "WHEN", "THEN", "ELSE", "CASE", "SELECT", "DISTINCT", "ALL"}
@@ -114,10 +106,14 @@ def split_sql_statements(sql: str) -> list[tuple[int, str]]:
 
 
 def is_word(tokens: list[Token], idx: int, *words: str) -> bool:
+    """Match keywords, excluding parameter names and qualified identifiers."""
     if idx >= len(tokens):
         return False
     kind, val = tokens[idx]
-    return kind == "WORD" and val.upper() in words
+    # SQLite folds ASCII only. Uppercasing a column like lımıt can invent a keyword.
+    if kind != "WORD" or not val.isascii() or val.upper() not in words:
+        return False
+    return idx == 0 or not is_punct(tokens, idx - 1, ".")
 
 
 def is_punct(tokens: list[Token], idx: int, ch: str) -> bool:
@@ -244,26 +240,51 @@ def _is_join_boundary(tokens: list[Token], pos: int) -> bool:
     return is_word(tokens, pos, "JOIN")
 
 
+def _after_expression(tokens: list[Token], pos: int) -> bool:
+    """A clause boundary or CASE terminator cannot occur where an operand is required."""
+    if pos == 0:
+        return False
+    kind, value = tokens[pos - 1]
+    if kind == "OP" or (kind == "OTHER" and value != "?") or (kind == "PUNCT" and value != ")"):
+        return False
+    if kind != "WORD":
+        return True
+    if is_word(tokens, pos - 1, "LIKE", "GLOB", "MATCH", "REGEXP", "ESCAPE"):
+        # ELSE match END uses a column. A pattern operator (including NOT LIKE)
+        # still needs its right operand, even when the left side is a parameter.
+        return pos > 1 and is_word(tokens, pos - 2, "THEN", "ELSE")
+    return not is_word(
+        tokens, pos - 1, "WHERE", "ON", "HAVING", "AND", "OR", "NOT", "IS", "FROM", "BETWEEN", "COLLATE",
+        "IN", "CASE", "WHEN", "THEN", "ELSE",
+    )
+
+
+def is_case_end(tokens: list[Token], pos: int) -> bool:
+    """SQLite permits end and t.end as columns inside a CASE expression."""
+    return is_word(tokens, pos, "END") and _after_expression(tokens, pos)
+
+
+def _ends_clause(tokens: list[Token], pos: int) -> bool:
+    # Treat a bare column as part of the predicate so we don't lose a trailing OR.
+    if is_word(tokens, pos, "WINDOW", "OFFSET", "FETCH", "FOR"):
+        return _after_expression(tokens, pos)
+    return is_word(tokens, pos, *CLAUSE_STOP_KEYWORDS)
+
+
 def extract_clause_slices(tokens: list[Token], target_keywords: frozenset[str]) -> list[list[Token]]:
     clauses: list[list[Token]] = []
-    pos = 0
-    end = len(tokens)
-    depth = 0
-    while pos < end:
+    pos = depth = 0
+    while pos < len(tokens):
         if is_punct(tokens, pos, "("):
             depth += 1
-            pos += 1
-            continue
-        if is_punct(tokens, pos, ")"):
+        elif is_punct(tokens, pos, ")"):
             depth = max(0, depth - 1)
-            pos += 1
-            continue
-        if depth == 0 and tokens[pos][0] == "WORD" and tokens[pos][1].upper() in target_keywords:
+        elif depth == 0 and is_word(tokens, pos, *target_keywords):
             stop_at_join = tokens[pos][1].upper() == "ON"
-            clause_start = pos + 1
-            pos = clause_start
+            pos += 1
+            clause_start = pos
             inner_depth = 0
-            while pos < end:
+            while pos < len(tokens):
                 if is_punct(tokens, pos, "("):
                     inner_depth += 1
                 elif is_punct(tokens, pos, ")"):
@@ -272,14 +293,13 @@ def extract_clause_slices(tokens: list[Token], target_keywords: frozenset[str]) 
                     inner_depth -= 1
                 elif inner_depth == 0 and (
                     is_punct(tokens, pos, ";")
-                    or is_word(tokens, pos, *CLAUSE_STOP_KEYWORDS)
+                    or _ends_clause(tokens, pos)
                     or (stop_at_join and _is_join_boundary(tokens, pos))
                 ):
                     break
                 pos += 1
-            clause_tokens = tokens[clause_start:pos]
-            if clause_tokens:
-                clauses.append(clause_tokens)
+            if pos > clause_start:
+                clauses.append(tokens[clause_start:pos])
             continue
         pos += 1
     return clauses
@@ -313,38 +333,40 @@ def runs_before_grouping(tokens: list[Token], idx: int) -> bool:
     return seen_from
 
 
+def top_level_positions(tokens: list[Token]) -> list[int]:
+    """Operator candidates outside parentheses and CASE expressions."""
+    positions: list[int] = []
+    parens = cases = 0
+    for idx in range(len(tokens)):
+        if is_punct(tokens, idx, "("):
+            parens += 1
+        elif is_punct(tokens, idx, ")"):
+            parens = max(0, parens - 1)
+        elif not parens:
+            if is_word(tokens, idx, "CASE"):
+                cases += 1
+            elif cases and is_case_end(tokens, idx):
+                cases -= 1
+            elif not cases:
+                positions.append(idx)
+    # An ambiguous CASE can hide a later OR. Do not prove anything from its prefix.
+    return [] if cases else positions
+
+
 def split_top_level_bool(tokens: list[Token], keyword: str) -> list[list[Token]]:
     parts: list[list[Token]] = []
     start = 0
-    paren_depth = 0
-    case_depth = 0
     in_between = False
-    for idx in range(len(tokens)):
-        if is_punct(tokens, idx, "("):
-            paren_depth += 1
-        elif is_punct(tokens, idx, ")"):
-            paren_depth = max(0, paren_depth - 1)
-        elif paren_depth == 0:
-            if is_word(tokens, idx, "CASE"):
-                case_depth += 1
-            elif is_word(tokens, idx, "END"):
-                case_depth = max(0, case_depth - 1)
-            elif case_depth == 0:
-                if is_word(tokens, idx, "BETWEEN"):
-                    in_between = True
-                elif is_word(tokens, idx, "AND"):
-                    if in_between:
-                        in_between = False
-                    elif keyword == "AND":
-                        if idx > start:
-                            parts.append(tokens[start:idx])
-                        start = idx + 1
-                elif is_word(tokens, idx, "OR"):
-                    in_between = False
-                    if keyword == "OR":
-                        if idx > start:
-                            parts.append(tokens[start:idx])
-                        start = idx + 1
+    for idx in top_level_positions(tokens):
+        if is_word(tokens, idx, "BETWEEN"):
+            in_between = True
+        elif is_word(tokens, idx, "AND", "OR"):
+            separator = in_between and is_word(tokens, idx, "AND")
+            in_between = False
+            if not separator and is_word(tokens, idx, keyword):
+                if idx > start:
+                    parts.append(tokens[start:idx])
+                start = idx + 1
     if start < len(tokens):
         parts.append(tokens[start:])
     return parts
@@ -383,47 +405,26 @@ def parse_simple_comparison(tokens: list[Token]) -> tuple[list[Token], str, list
     unwrapped = unwrap_parens(tokens)
     if not unwrapped or is_word(unwrapped, 0, "NOT"):
         return None
-    paren_depth = 0
-    case_depth = 0
     op_idx: int | None = None
-    for idx, (kind, val) in enumerate(unwrapped):
-        if kind == "PUNCT" and val == "(":
-            paren_depth += 1
-        elif kind == "PUNCT" and val == ")":
-            paren_depth = max(0, paren_depth - 1)
-        elif paren_depth == 0:
-            if kind == "WORD" and val.upper() == "CASE":
-                case_depth += 1
-            elif kind == "WORD" and val.upper() == "END":
-                case_depth = max(0, case_depth - 1)
-            elif case_depth == 0 and kind == "OP" and val in COMPARISON_OPS:
-                if op_idx is not None:
-                    return None
-                op_idx = idx
+    for idx in top_level_positions(unwrapped):
+        kind, val = unwrapped[idx]
+        if kind == "OP" and val in COMPARISON_OPS:
+            if op_idx is not None:
+                return None
+            op_idx = idx
     if op_idx is None or op_idx == 0 or op_idx == len(unwrapped) - 1:
         return None
     return unwrapped[:op_idx], unwrapped[op_idx][1], unwrapped[op_idx + 1 :]
 
 
 def is_is_null_predicate(tokens: list[Token]) -> bool:
-    paren_depth = 0
-    case_depth = 0
-    for idx in range(len(tokens)):
-        if is_punct(tokens, idx, "("):
-            paren_depth += 1
-        elif is_punct(tokens, idx, ")"):
-            paren_depth = max(0, paren_depth - 1)
-        elif paren_depth == 0:
-            if is_word(tokens, idx, "CASE"):
-                case_depth += 1
-            elif is_word(tokens, idx, "END"):
-                case_depth = max(0, case_depth - 1)
-            elif case_depth == 0 and is_word(tokens, idx, "IS"):
-                if is_word(tokens, idx + 1, "NULL"):
-                    return True
-                if is_word(tokens, idx + 1, "NOT") and is_word(tokens, idx + 2, "NULL"):
-                    return True
+    for idx in top_level_positions(tokens):
+        if is_word(tokens, idx, "IS"):
+            rhs = idx + 1 + int(is_word(tokens, idx + 1, "NOT"))
+            if is_word(tokens, rhs, "NULL"):
+                return True
     return False
+
 
 def extract_case_when_predicates(tokens: list[Token]) -> list[list[Token]]:
     """Return the predicate tokens between WHEN and THEN of every CASE expression."""

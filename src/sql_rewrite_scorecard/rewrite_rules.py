@@ -24,6 +24,7 @@ from sql_rewrite_scorecard.rule01_not_in import (
     rule01_theorem,
 )
 from sql_rewrite_scorecard.rule_tautology import check_rule04_expr, check_rule10_self_equality
+from sql_rewrite_scorecard.sqlite_names import ref_key
 from sql_rewrite_scorecard.subquery_sites import is_ref_filtered_not_null, not_null_filtered_refs
 from sql_rewrite_scorecard.tokens import (
     FLIPPED_OPS,
@@ -38,6 +39,7 @@ from sql_rewrite_scorecard.tokens import (
     is_word,
     parse_simple_comparison,
     split_top_level_commas,
+    top_level_positions,
     unwrap_parens,
 )
 
@@ -69,9 +71,9 @@ def _has_nonnull_fallback_arg(
         ref = parse_bare_column_ref(arg) or is_shadowed_bool_column(arg, node, tables, columns)
         if ref is None:
             continue
-        qual, col = ref
+        qual, col = ref_key(ref)
         for table, alias in node.sources:
-            if table is not None and (qual is None or alias == qual.lower()) and col.lower() in columns.get(table, {}):
+            if table is not None and (qual is None or alias == qual) and col in columns.get(table, {}):
                 return True
     return all(is_null_literal(arg) or is_nonnull_literal(arg, node, tables, columns) for arg in args)
 
@@ -507,22 +509,7 @@ def _parse_is_distinct_predicate(
     if not unwrapped:
         return None
 
-    depth = 0
-    case_nesting = 0
-    is_positions: list[int] = []
-    for idx in range(len(unwrapped)):
-        if is_punct(unwrapped, idx, "("):
-            depth += 1
-        elif is_punct(unwrapped, idx, ")"):
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            if is_word(unwrapped, idx, "CASE"):
-                case_nesting += 1
-            elif is_word(unwrapped, idx, "END"):
-                case_nesting = max(0, case_nesting - 1)
-            elif case_nesting == 0 and is_word(unwrapped, idx, "IS"):
-                is_positions.append(idx)
-
+    is_positions = [idx for idx in top_level_positions(unwrapped) if is_word(unwrapped, idx, "IS")]
     if len(is_positions) != 1:
         return None
     idx = is_positions[0]
